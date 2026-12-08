@@ -1,11 +1,11 @@
-// Builds the decompression part of libdeflate 1.26 (third_party/libdeflate,
+// Builds the zlib part of libdeflate 1.26 (third_party/libdeflate,
 // MIT License, see COPYING there; unmodified upstream source) with the C
 // compiler of the configured linker (llvm-mingw clang), into a static
 // library that src/inflate.rs links.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SOURCES: [&str; 5] = ["lib/deflate_decompress.c", "lib/zlib_decompress.c", "lib/adler32.c", "lib/utils.c", "lib/x86/cpu_features.c"];
+const SOURCES: [&str; 8] = ["lib/deflate_decompress.c", "lib/zlib_decompress.c", "lib/deflate_compress.c", "lib/zlib_compress.c", "lib/crc32.c", "lib/adler32.c", "lib/utils.c", "lib/x86/cpu_features.c"];
 
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party").join("libdeflate");

@@ -4,7 +4,9 @@
 //!
 //! Works purely at API boundaries: the proxy forwards D3D11, and the game's
 //! import-table pointers for a few kernel32 file functions are redirected.
-//! No game code is read or modified, and no file on disk is changed.
+//! No game code is read or modified, and no file on disk is changed. (Hand-drawn
+//! tattoos, see save.rs, do show in what the game itself writes: zero padding
+//! after each one in new saves, the enlarged image in its caches and backups.)
 #![allow(non_snake_case, clippy::missing_safety_doc, function_casts_as_integer)]
 
 mod bytes;
@@ -14,6 +16,7 @@ mod inflate;
 mod lrle;
 mod pool;
 mod rle;
+mod save;
 mod sgr;
 mod vfs;
 
@@ -51,6 +54,8 @@ extern "system" {
     fn GetSystemDirectoryW(buf: *mut u16, n: u32) -> u32;
     fn DisableThreadLibraryCalls(m: P) -> i32;
     fn GetFileType(h: P) -> u32;
+    fn GetLastError() -> u32;
+    fn SetLastError(e: u32);
     fn GetFinalPathNameByHandleW(h: P, buf: *mut u16, n: u32, flags: u32) -> u32;
     fn SetFilePointerEx(h: P, dist: i64, newpos: *mut i64, method: u32) -> i32;
     fn Sleep(ms: u32);
@@ -275,7 +280,7 @@ unsafe extern "system" fn veh(ep: *const [*const u8; 2]) -> i32 {
 
 // ------------------------------------------------------------ safety level
 
-const VERSION: &str = "1.1.1";
+const VERSION: &str = "1.1.2";
 
 fn level_path() -> std::path::PathBuf {
     exe_sibling("S4HQxNHQ.level")
@@ -322,6 +327,7 @@ static O_GFSEX: AtomicUsize = AtomicUsize::new(0);
 static O_GFS: AtomicUsize = AtomicUsize::new(0);
 static O_CFW: AtomicUsize = AtomicUsize::new(0);
 static O_CFA: AtomicUsize = AtomicUsize::new(0);
+static O_WRITEFILE: AtomicUsize = AtomicUsize::new(0);
 
 static N_VREADS: AtomicU64 = AtomicU64::new(0);
 static N_VBYTES: AtomicU64 = AtomicU64::new(0);
@@ -454,6 +460,198 @@ fn sgr_opened(h: P, path: &str) {
     }
 }
 
+/// Open handles of save files with hand-drawn tattoos, and what the game sees in them.
+fn saves() -> &'static RwLock<HashMap<usize, Arc<save::View>>> {
+    static S: OnceLock<RwLock<HashMap<usize, Arc<save::View>>>> = OnceLock::new();
+    S.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Set once a save with enlarged tattoos was opened (until then nothing needs a look).
+static SAVE_SEEN: AtomicBool = AtomicBool::new(false);
+
+fn save_view(h: P) -> Option<Arc<save::View>> {
+    if !SAVE_SEEN.load(Ordering::Relaxed) {
+        return None;
+    }
+    rd(saves()).get(&(h as usize)).cloned()
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationFile(h: P, iosb: *mut [usize; 2], info: *mut u32, len: u32, class: i32) -> i32;
+}
+
+/// The game opened `name`. A save file opened only for reading
+/// gets its hand-drawn tattoos enlarged (see save.rs). Read through the game's
+/// own handle, whose file pointer is left as it was.
+unsafe fn save_opened(h: P, name: &str, by: &str) {
+    if h as isize == -1 || !name.to_ascii_lowercase().ends_with(".save") {
+        return;
+    }
+    let base = name.rsplit(['\\', '/']).next().unwrap_or("");
+    let (mut access, mut mode, mut iosb) = (0u32, 0u32, [0usize; 2]);
+    let known = NtQueryInformationFile(h, &mut iosb, &mut access, 4, 8) >= 0 && NtQueryInformationFile(h, &mut iosb, &mut mode, 4, 16) >= 0;
+    // readable, not writable (data, append), synchronous
+    let eligible = known && access & 1 != 0 && access & 6 == 0 && mode & 0x30 != 0;
+    note_v(|| format!("save file opened by {by}: {base} access={access:#x} mode={mode:#x} usable={eligible}"));
+    if !eligible || !(HQ_SEEN.load(Ordering::Relaxed) || hq_setting() == Some(true)) {
+        return;
+    }
+    let read = orig!(O_READFILE, unsafe extern "system" fn(P, P, u32, *mut u32, *const [usize; 4]) -> i32);
+    let (mut start, mut eof) = (0i64, 0i64);
+    if SetFilePointerEx(h, 0, &mut start, 1) == 0 || SetFilePointerEx(h, 0, &mut eof, 2) == 0 {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let v = guarded(|| {
+        save::view(eof as u64, |pos, n| {
+            let mut b = vec![0u8; n];
+            let mut got = 0u32;
+            let ok = SetFilePointerEx(h, pos as i64, std::ptr::null_mut(), 0) != 0 && read(h, b.as_mut_ptr() as P, n as u32, &mut got, std::ptr::null()) != 0;
+            (ok && got as usize == n).then_some(b)
+        })
+    });
+    SetFilePointerEx(h, start, std::ptr::null_mut(), 0);
+    if let Some(Some(v)) = v {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut seen = lk(&SEEN);
+        if !seen.iter().any(|b| b == base) {
+            seen.push(base.to_string());
+            note(&format!("{base}: {} hand-drawn tattoos enlarged in memory ({} ms)", v.count, t0.elapsed().as_millis()));
+        }
+        drop(seen);
+        wr(saves()).insert(h as usize, Arc::new(v));
+        SAVE_SEEN.store(true, Ordering::Relaxed);
+    }
+}
+
+// Saves are read and written by Simulation_x64.dll, which has imports of its
+// own. These hooks are for that module: they only concern save files.
+
+type ReadFn = unsafe extern "system" fn(P, P, u32, *mut u32, *const [usize; 4]) -> i32;
+
+unsafe extern "system" fn s_readfile(h: P, buf: P, n: u32, read: *mut u32, ovl: *const [usize; 4]) -> i32 {
+    if save_view(h).is_some() {
+        h_readfile(h, buf, n, read, ovl)
+    } else {
+        orig!(O_READFILE, ReadFn)(h, buf, n, read, ovl)
+    }
+}
+
+unsafe extern "system" fn s_sfpex(h: P, dist: i64, newpos: *mut i64, method: u32) -> i32 {
+    let f = orig!(O_SFPEX, unsafe extern "system" fn(P, i64, *mut i64, u32) -> i32);
+    match save_view(h) {
+        Some(v) if method == 2 => f(h, v.vend() as i64 + dist, newpos, 0),
+        _ => f(h, dist, newpos, method),
+    }
+}
+
+unsafe extern "system" fn s_sfp(h: P, lo: i32, hi: *mut i32, method: u32) -> u32 {
+    let f = orig!(O_SFP, unsafe extern "system" fn(P, i32, *mut i32, u32) -> u32);
+    if method == 2 && save_view(h).is_some() {
+        return h_sfp(h, lo, hi, method);
+    }
+    f(h, lo, hi, method)
+}
+
+unsafe extern "system" fn s_gfsex(h: P, out: *mut i64) -> i32 {
+    let f = orig!(O_GFSEX, unsafe extern "system" fn(P, *mut i64) -> i32);
+    let r = f(h, out);
+    if let Some(v) = save_view(h).filter(|_| r != 0 && !out.is_null()) {
+        *out = v.vend() as i64;
+    }
+    r
+}
+
+/// Wait for Simulation_x64.dll and redirect its file functions.
+unsafe fn hook_simulation() {
+    let name: Vec<u16> = "Simulation_x64.dll\0".encode_utf16().collect();
+    let t0 = std::time::Instant::now();
+    let mut m = GetModuleHandleW(name.as_ptr());
+    while m.is_null() {
+        if t0.elapsed().as_secs() > 1800 {
+            note_v(|| "Simulation_x64.dll was not loaded".into());
+            return;
+        }
+        Sleep(if t0.elapsed().as_secs() < 300 { 20 } else { 500 });
+        m = GetModuleHandleW(name.as_ptr());
+    }
+    let pairs = [
+        (k32(b"ReadFile\0"), s_readfile as usize),
+        (k32(b"CloseHandle\0"), h_closehandle as usize),
+        (k32(b"SetFilePointerEx\0"), s_sfpex as usize),
+        (k32(b"SetFilePointer\0"), s_sfp as usize),
+        (k32(b"GetFileSizeEx\0"), s_gfsex as usize),
+        (k32(b"CreateFileW\0"), s_createfilew as usize),
+        (k32(b"CreateFileA\0"), s_createfilea as usize),
+        (k32(b"WriteFile\0"), h_writefile as usize),
+    ];
+    // The loader may still be filling its import table.
+    let mut hits = [0usize; 8];
+    for _ in 0..30 {
+        for (t, n) in hits.iter_mut().zip(swap_module(m as usize, &pairs, true)) {
+            *t += n;
+        }
+        Sleep(100);
+    }
+    let names = ["ReadFile", "CloseHandle", "SetFilePointerEx", "SetFilePointer", "GetFileSizeEx", "CreateFileW", "CreateFileA", "WriteFile"];
+    let l: Vec<String> = names.iter().zip(hits).map(|(n, c)| format!("{n}={c}")).collect();
+    note_v(|| format!("save file hooks installed (Simulation_x64.dll): {}", l.join(" ")));
+}
+
+/// Read from a save file with enlarged tattoos, at `pos`: (success, bytes read).
+/// The file pointer ends up behind what was read.
+unsafe fn save_read(v: &save::View, h: P, pos: u64, out: &mut [u8]) -> (i32, usize) {
+    let f = orig!(O_READFILE, unsafe extern "system" fn(P, P, u32, *mut u32, *const [usize; 4]) -> i32);
+    let mut done = 0usize;
+    if pos < v.eof {
+        let k = (v.eof - pos).min(out.len() as u64) as usize;
+        let mut got = 0u32;
+        if SetFilePointerEx(h, pos as i64, std::ptr::null_mut(), 0) == 0 {
+            return (0, 0);
+        }
+        let r = f(h, out.as_mut_ptr() as P, k as u32, &mut got, std::ptr::null());
+        done = got as usize;
+        if r == 0 {
+            return (0, done);
+        }
+        v.overlay(pos, &mut out[..done]);
+    }
+    if pos + done as u64 >= v.eof {
+        let k = v.appended(pos + done as u64, &mut out[done..]);
+        done += k;
+        static N: AtomicU64 = AtomicU64::new(0);
+        if k > 0 && N.fetch_add(1, Ordering::Relaxed) < 40 {
+            note_v(|| format!("enlarged tattoo read: pos={pos} len={}", out.len()));
+        }
+    }
+    SetFilePointerEx(h, (pos + done as u64) as i64, std::ptr::null_mut(), 0);
+    (1, done)
+}
+
+/// What the game writes to files: enlarged tattoos go back to their originals.
+unsafe extern "system" fn h_writefile(h: P, buf: P, n: u32, written: *mut u32, ovl: P) -> i32 {
+    let f = orig!(O_WRITEFILE, unsafe extern "system" fn(P, P, u32, *mut u32, P) -> i32);
+    if SAVE_SEEN.load(Ordering::Relaxed) && ovl.is_null() && !buf.is_null() && n > 1000 {
+        let r = guarded(|| save::restore(std::slice::from_raw_parts(buf as *const u8, n as usize)));
+        if let Some(Some((d, k))) = r {
+            // Only files that stay (saves, tray) get the original. The game hands tattoos on
+            // through a temporary package (package-clientdb-*.pkg), which keeps the large size.
+            let mut b = [0u16; 2048];
+            let len = GetFinalPathNameByHandleW(h, b.as_mut_ptr(), 2048, 0) as usize;
+            let path = if len < 2048 { String::from_utf16_lossy(&b[..len]).to_lowercase() } else { String::new() };
+            note_v(|| format!("tattoo data written to {}", path.rsplit('\\').next().unwrap_or("")));
+            let name = path.rsplit('\\').next().unwrap_or("");
+            if !name.contains(".save") && !path.contains("\\tray\\") {
+                return f(h, buf, n, written, ovl);
+            }
+            note_v(|| format!("{k} hand-drawn tattoos written back in their original size"));
+            return f(h, d.as_ptr() as P, n, written, ovl);
+        }
+    }
+    f(h, buf, n, written, ovl)
+}
+
 /// What is known about a handle, without looking the file up.
 fn known(h: P) -> Option<Option<Arc<HState>>> {
     rd(handles()).get(&(h as usize)).map(|e| e.1.clone())
@@ -461,6 +659,9 @@ fn known(h: P) -> Option<Option<Arc<HState>>> {
 
 /// Drop what is known about a handle value (it was closed or is being reused).
 fn forget(h: P) {
+    if save_view(h).is_some() {
+        wr(saves()).remove(&(h as usize));
+    }
     if known(h).is_some() {
         wr(handles()).remove(&(h as usize));
         wr(sgrs()).remove(&(h as usize));
@@ -601,6 +802,28 @@ unsafe fn resolve(h: P) -> Option<Arc<HState>> {
 
 unsafe extern "system" fn h_readfile(h: P, buf: P, n: u32, read: *mut u32, ovl: *const [usize; 4]) -> i32 {
     let f = orig!(O_READFILE, unsafe extern "system" fn(P, P, u32, *mut u32, *const [usize; 4]) -> i32);
+    if let Some(v) = save_view(h).filter(|_| !buf.is_null() && n > 0) {
+        let mut pos = -1i64;
+        if !ovl.is_null() {
+            pos = (*ovl)[2] as i64; // Offset and OffsetHigh
+        } else if SetFilePointerEx(h, 0, &mut pos, 1) == 0 {
+            pos = -1;
+        }
+        let out = std::slice::from_raw_parts_mut(buf as *mut u8, n as usize);
+        if pos >= 0 {
+            // after an internal error the read fails
+            let (r, got) = guarded(|| save_read(&v, h, pos as u64, out)).unwrap_or((0, 0));
+            if !read.is_null() {
+                *read = got as u32;
+            }
+            if !ovl.is_null() {
+                let o = ovl as *mut usize; // Internal (status), InternalHigh (bytes)
+                *o = 0;
+                *o.add(1) = got;
+            }
+            return r;
+        }
+    }
     if !ovl.is_null() || buf.is_null() {
         return f(h, buf, n, read, ovl);
     }
@@ -719,17 +942,56 @@ unsafe extern "system" fn h_closehandle(h: P) -> i32 {
 
 type CreateFileFn = unsafe extern "system" fn(P, u32, u32, P, u32, u32, P) -> P;
 
+unsafe fn name_w(name: P) -> String {
+    if name.is_null() {
+        return String::new();
+    }
+    let w = name as *const u16;
+    let n = (0..32768).find(|i| *w.add(*i) == 0).unwrap_or(0);
+    String::from_utf16_lossy(std::slice::from_raw_parts(w, n))
+}
+
+unsafe fn name_a(name: P) -> String {
+    if name.is_null() {
+        return String::new();
+    }
+    std::ffi::CStr::from_ptr(name as _).to_string_lossy().into_owned()
+}
+
 // A handle value handed out by CreateFile is new, whatever an earlier owner
 // of the same value was (it may have been closed without us seeing it).
+unsafe fn created(h: P, name: impl FnOnce() -> String, by: &str) {
+    let e = GetLastError();
+    guarded(|| {
+        forget(h);
+        if h as isize != -1 {
+            save_opened(h, &name(), by);
+        }
+    });
+    SetLastError(e);
+}
+
 unsafe extern "system" fn h_createfilew(name: P, access: u32, share: u32, sa: P, disp: u32, flags: u32, tmpl: P) -> P {
     let r = orig!(O_CFW, CreateFileFn)(name, access, share, sa, disp, flags, tmpl);
-    guarded(|| forget(r));
+    created(r, || name_w(name), "game");
     r
 }
 
 unsafe extern "system" fn h_createfilea(name: P, access: u32, share: u32, sa: P, disp: u32, flags: u32, tmpl: P) -> P {
     let r = orig!(O_CFA, CreateFileFn)(name, access, share, sa, disp, flags, tmpl);
-    guarded(|| forget(r));
+    created(r, || name_a(name), "game");
+    r
+}
+
+unsafe extern "system" fn s_createfilew(name: P, access: u32, share: u32, sa: P, disp: u32, flags: u32, tmpl: P) -> P {
+    let r = orig!(O_CFW, CreateFileFn)(name, access, share, sa, disp, flags, tmpl);
+    created(r, || name_w(name), "simulation");
+    r
+}
+
+unsafe extern "system" fn s_createfilea(name: P, access: u32, share: u32, sa: P, disp: u32, flags: u32, tmpl: P) -> P {
+    let r = orig!(O_CFA, CreateFileFn)(name, access, share, sa, disp, flags, tmpl);
+    created(r, || name_a(name), "simulation");
     r
 }
 
@@ -768,6 +1030,9 @@ unsafe extern "system" fn h_sfpex(h: P, dist: i64, newpos: *mut i64, method: u32
     let f = orig!(O_SFPEX, unsafe extern "system" fn(P, i64, *mut i64, u32) -> i32);
     guarded(|| seek_seen(h, method, dist));
     if method == 2 {
+        if let Some(v) = save_view(h) {
+            return f(h, v.vend() as i64 + dist, newpos, 0);
+        }
         if let Some(Some(st)) = guarded(|| resolve(h)) {
             // FILE_END must be relative to the size we report.
             return f(h, st.pkg.vend as i64 + dist, newpos, 0);
@@ -781,16 +1046,16 @@ unsafe extern "system" fn h_sfp(h: P, lo: i32, hi: *mut i32, method: u32) -> u32
     let dist = if hi.is_null() { lo as i64 } else { ((*hi as i64) << 32) | (lo as u32 as i64) };
     guarded(|| seek_seen(h, method, dist));
     if method == 2 {
-        if let Some(Some(st)) = guarded(|| resolve(h)) {
-            if st.pkg.vend != st.pkg.eof {
-                let new = st.pkg.vend as i64 + dist;
-                let mut h2 = (new >> 32) as i32;
-                let r = f(h, new as i32, &mut h2, 0);
-                if !hi.is_null() {
-                    *hi = h2;
-                }
-                return r;
+        let sv = save_view(h).map(|v| v.vend());
+        let pv = || guarded(|| resolve(h)).flatten().filter(|s| s.pkg.vend != s.pkg.eof).map(|s| s.pkg.vend);
+        if let Some(end) = sv.or_else(pv) {
+            let new = end as i64 + dist;
+            let mut h2 = (new >> 32) as i32;
+            let r = f(h, new as i32, &mut h2, 0);
+            if !hi.is_null() {
+                *hi = h2;
             }
+            return r;
         }
     }
     f(h, lo, hi, method)
@@ -801,7 +1066,9 @@ unsafe extern "system" fn h_gfsex(h: P, out: *mut i64) -> i32 {
     let r = f(h, out);
     if r != 0 && !out.is_null() {
         guarded(|| recheck(h));
-        if let Some(Some(st)) = guarded(|| resolve(h)) {
+        if let Some(v) = save_view(h) {
+            *out = v.vend() as i64;
+        } else if let Some(Some(st)) = guarded(|| resolve(h)) {
             *out = st.pkg.vend as i64;
         }
     }
@@ -813,11 +1080,12 @@ unsafe extern "system" fn h_gfs(h: P, hi: *mut u32) -> u32 {
     let r = f(h, hi);
     if r != u32::MAX {
         guarded(|| recheck(h));
-        if let Some(Some(st)) = guarded(|| resolve(h)) {
+        let sv = save_view(h).map(|v| v.vend());
+        if let Some(end) = sv.or_else(|| guarded(|| resolve(h)).flatten().map(|s| s.pkg.vend)) {
             if !hi.is_null() {
-                *hi = (st.pkg.vend >> 32) as u32;
+                *hi = (end >> 32) as u32;
             }
-            return st.pkg.vend as u32;
+            return end as u32;
         }
     }
     r
@@ -827,8 +1095,12 @@ unsafe extern "system" fn h_gfs(h: P, hi: *mut u32) -> u32 {
 /// replace it with `to` when `write` is set, otherwise only count (and stop
 /// as soon as every `from` has been seen once).
 unsafe fn swap_imports(pairs: &[(usize, usize)], write: bool) -> Vec<usize> {
+    swap_module(GetModuleHandleW(std::ptr::null()) as usize, pairs, write)
+}
+
+/// The same for any module, by its base address.
+unsafe fn swap_module(base: usize, pairs: &[(usize, usize)], write: bool) -> Vec<usize> {
     let mut hits = vec![0usize; pairs.len()];
-    let base = GetModuleHandleW(std::ptr::null()) as usize;
     if base == 0 {
         return hits;
     }
@@ -926,12 +1198,12 @@ unsafe fn imports_ready() -> bool {
     swap_imports(want, false).iter().all(|n| *n > 0)
 }
 
-const HOOK_NAMES: [&str; 8] = ["ReadFile", "CloseHandle", "SetFilePointerEx", "SetFilePointer", "GetFileSizeEx", "GetFileSize", "CreateFileW", "CreateFileA"];
+const HOOK_NAMES: [&str; 9] = ["ReadFile", "CloseHandle", "SetFilePointerEx", "SetFilePointer", "GetFileSizeEx", "GetFileSize", "CreateFileW", "CreateFileA", "WriteFile"];
 
 /// Redirect the game's import slots. Safe to repeat: slots already
 /// redirected no longer match and are left alone.
 unsafe fn hook_file_io() -> Vec<usize> {
-    let targets: [(&[u8], &AtomicUsize, usize); 8] = [
+    let targets: [(&[u8], &AtomicUsize, usize); 9] = [
         (b"ReadFile\0", &O_READFILE, h_readfile as usize),
         (b"CloseHandle\0", &O_CLOSEHANDLE, h_closehandle as usize),
         (b"SetFilePointerEx\0", &O_SFPEX, h_sfpex as usize),
@@ -940,6 +1212,7 @@ unsafe fn hook_file_io() -> Vec<usize> {
         (b"GetFileSize\0", &O_GFS, h_gfs as usize),
         (b"CreateFileW\0", &O_CFW, h_createfilew as usize),
         (b"CreateFileA\0", &O_CFA, h_createfilea as usize),
+        (b"WriteFile\0", &O_WRITEFILE, h_writefile as usize),
     ];
     let mut pairs = Vec::new();
     for (name, slot, hook) in targets {
@@ -958,6 +1231,7 @@ unsafe fn early_file_hook() {
             Sleep(1); // let the loader finish writing the table
             let mut hits = hook_file_io();
             placed = hits[0] > 0;
+            std::thread::spawn(|| unsafe { hook_simulation() });
             let ms = t0.elapsed().as_millis();
             // The loader may still be filling slots: look again for a while.
             let mut late = 0;

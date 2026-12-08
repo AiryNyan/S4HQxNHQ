@@ -1,6 +1,6 @@
 [package]
 name = "s4hqxnhq"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2021"
 
 [lib]
@@ -25,3 +25,7 @@ path = "src/bin/hqxtest.rs"
 [[bin]]
 name = "e2e"
 path = "src/bin/e2e.rs"
+
+[[bin]]
+name = "savetest"
+path = "src/bin/savetest.rs"
